@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 import requests
 from urllib.parse import quote
 from dotenv import load_dotenv
-from fastapi import FastAPI, Query, Response
+from fastapi import FastAPI, Query, Response, UploadFile, File
 from fastapi.responses import JSONResponse
 from fastapi.responses import StreamingResponse
 from PIL import Image, ImageDraw, ImageFont
@@ -38,6 +38,65 @@ LLM_TOKEN = os.getenv("LLM_TOKEN", "")
 # Разрешение экрана ESP32 (горизонтальная / альбомная ориентация)
 WIDTH = 320
 HEIGHT = 170
+
+# --------------------------------------------------------------------------
+# SPEECH-TO-TEXT: Яндекс SpeechKit, синхронное распознавание (ru-RU).
+# Платформа принимает сырой LPCM (без WAV-заголовка) или OGG/MP3.
+# Наша запись с ESP32 — WAV (PCM 16 бит mono 8 кГц), поэтому отрезаем
+# 44-байтовый RIFF-заголовок и отправляем чистый PCM.
+# В .env: AI_STUDIO_TOKEN (API-ключ), опционально YC_FOLDER_ID.
+# --------------------------------------------------------------------------
+
+SPEECHKIT_URL = "https://stt.api.cloud.yandex.net/speech/v1/stt:recognize"
+YC_FOLDER_ID = os.getenv("YC_FOLDER_ID", "")
+
+
+def transcribe_wav(wav_bytes: bytes) -> str:
+    """Распознаёт русский язык через Яндекс SpeechKit. Возвращает текст или пустую строку."""
+    try:
+        api_key = os.getenv("AI_STUDIO_TOKEN", "")
+        if not api_key:
+            print("Ошибка: AI_STUDIO_TOKEN не задан в .env!")
+            return ""
+
+        # Отрезаем WAV-заголовок (44 байта), SpeechKit принимает сырой LPCM
+        pcm = wav_bytes[44:] if len(wav_bytes) > 44 else wav_bytes
+
+        params = {
+            "lang": "ru-RU",
+            "topic": "general",
+            "format": "lpcm",
+            "sampleRateHertz": "8000",
+        }
+        if YC_FOLDER_ID:
+            params["folderId"] = YC_FOLDER_ID
+
+        headers = {
+            "Authorization": f"Api-Key {api_key}",
+            "Content-Type": "application/octet-stream",
+        }
+
+        res = http_session.post(SPEECHKIT_URL, params=params, headers=headers,
+                                data=pcm, timeout=25)
+        res.raise_for_status()
+        data = res.json()
+
+        if data.get("result"):
+            result = data["result"]
+            # result обычно строка; на всякий случай поддерживаем и список чанков
+            text = " ".join(result) if isinstance(result, list) else str(result)
+            text = text.strip()
+            print(f"STT (Yandex): '{text}'")
+            return text
+        print("STT: пустой результат, ответ сервера: " + str(data)[:200])
+        return ""
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        body = getattr(getattr(e, 'response', None), 'text', '')
+        if body:
+            print("STT ошибка, ответ Yandex: " + body[:300])
+        return ""
 
 # Вспомогательная функция: Конвертация PIL Image в массив байт RGB565.
 # ВАЖНО: байты идут в порядке Little Endian (младший байт первым) — так их ожидает
@@ -369,10 +428,34 @@ tools_definition = [
 ]
 
 # --------------------------------------------------------------------------
+# ЭНДПОИНТ ГОЛОСОВОЙ КОМАНДЫ (WAV с ESP32 -> STT -> ИИ)
+# --------------------------------------------------------------------------
+@app.post("/voice")
+async def process_voice(file: UploadFile = File(..., description="WAV-файл записи с микрофона")):
+    """Принимает WAV с устройства, распознаёт речь (ru) и передаёт текст в ИИ-диспетчер."""
+    wav_bytes = await file.read()
+    if not wav_bytes:
+        return JSONResponse(status_code=400, content={"error": "Пустой аудиофайл"})
+
+    text = transcribe_wav(wav_bytes)
+    if not text:
+        return JSONResponse(status_code=400, content={"error": "Не удалось распознать речь"})
+
+    print(f"Голосовая команда распознана: {text}")
+    return await process_text(text=text)
+
+
+# --------------------------------------------------------------------------
 # ГЛАВНЫЙ ЭНДПОИНТ ДЛЯ ESP32
 # --------------------------------------------------------------------------
 @app.get("/command")
 async def process_command(text: str = Query(..., description="Текстовый промт от устройства")):
+    return await process_text(text=text)
+
+
+
+async def process_text(text: str = Query(..., description="Текстовый промт от устройства")):
+    """Общая логика: текст -> ИИ с tool calling -> картинка RGB565 или JSON-команда."""
     headers = {
         "Authorization": f"Bearer {LLM_TOKEN}",
         "Content-Type": "application/json"
