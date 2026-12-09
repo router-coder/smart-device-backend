@@ -411,6 +411,22 @@ tools_definition = [
     {
         "type": "function",
         "function": {
+            "name": "show_current_time",
+            "description": "Показать текущее время на экране устройства (работающие часы). Если пользователь не указал часовой пояс или город, используй Europe/Moscow.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "timezone": {
+                        "type": "string",
+                        "description": "Часовой пояс в формате IANA, например: Europe/Moscow, Europe/London, Asia/Tokyo. По умолчанию Europe/Moscow."
+                    }
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "generate_password_tool",
             "description": "Сгенерировать надежный пароль и показать его на экране. Ты обязан сам выбрать оптимальную длину и набор символов в зависимости от назначения, которое указал пользователь (Wi-Fi, сайт, банковский аккаунт и т.д.).",
             "parameters": {
@@ -524,6 +540,28 @@ async def process_text(text: str = Query(..., description="Текстовый п
                     "type": "action",
                     "command": "countdown",
                     "duration_seconds": duration
+                })
+
+            # --- СЦЕНАРИЙ 3.1: ТЕКУЩЕЕ ВРЕМЯ (работающие часы на устройстве) ---
+            elif func_name == "show_current_time":
+                from zoneinfo import ZoneInfo
+                tz_name = arguments.get("timezone") or "Europe/Moscow"
+                try:
+                    tz = ZoneInfo(tz_name)
+                except Exception:
+                    tz = ZoneInfo("Europe/Moscow")
+                    tz_name = "Europe/Moscow"
+                now_utc = datetime.now(ZoneInfo("UTC"))
+                epoch = int(now_utc.timestamp())
+                # Смещение с учётом летнего/зимнего времени
+                offset_seconds = int(tz.utcoffset(now_utc).total_seconds())
+                print(f"Часы: {tz_name}, UTC={epoch}, offset={offset_seconds}")
+                return JSONResponse({
+                    "type": "action",
+                    "command": "clock",
+                    "epoch_utc": epoch,
+                    "offset_seconds": offset_seconds,
+                    "timezone": tz_name
                 })
 
             # --- СЦЕНАРИЙ 4: ПРОГНОЗ ПОГОДЫ НА 3 ДНЯ ---

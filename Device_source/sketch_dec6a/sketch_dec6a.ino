@@ -46,6 +46,7 @@ String urlEncode(String str);
 String buildBackendUrl(String textCommand);
 void sendToBackend(String textCommand);
 void runLocalCountdown(int totalSeconds);
+void runLocalClock(long epochUtc, long offsetSeconds);
 void updateDisplay(String title, String message, uint16_t color);
 void showIdleScreen();
 void saveParamsCallback();
@@ -210,6 +211,10 @@ void checkResetButton() {
             if (recordAudio()) {
                 sendVoiceToBackend();
             }
+            // Пауза для просмотра результата уже внутри sendVoiceToBackend();
+            // если BOOT удерживается (пропуск просмотра), ждём отпускания,
+            // чтобы не начать запись заново
+            while (digitalRead(RESET_BUTTON_PIN) == LOW) delay(20);
             showIdleScreen();
         }
     }
@@ -289,7 +294,16 @@ String buildBackendUrl(String textCommand) {
 // работает даже при включённом Wi-Fi, в отличие от ADC2).
 // Центральная точка MAX4466 ≈ VCC/2 (~1.65В) => ~1650 мВ.
 bool recordAudio() {
-    if (audioBuffer == NULL || voiceBusy) return false;
+    if (voiceBusy) return false;
+    // Выделяем буфер только на время записи+отправки
+    if (audioBuffer == NULL) {
+        audioBuffer = (int16_t*)malloc(RECORD_SAMPLES * sizeof(int16_t));
+        if (audioBuffer == NULL) {
+            Serial.printf("Ошибка RAM: нет %u байт под аудио! Свободно: %u\n",
+                          RECORD_SAMPLES * 2, ESP.getFreeHeap());
+            return false;
+        }
+    }
     voiceBusy = true;
 
     Serial.println("Запись начата...");
@@ -319,6 +333,7 @@ bool recordAudio() {
     voiceBusy = false;
     return true;
 }
+// ПРИМЕЧАНИЕ: аудио-буфер освобождается в checkResetButton() после отправки
 
 // --- СБОРКА WAV-ФАЙЛА В ПАМЯТИ (PCM 16 бит mono 8 кГц, заголовок RIFF 44 байта) ---
 size_t buildWav(uint8_t* out, size_t outSize) {
@@ -448,6 +463,12 @@ void sendVoiceToBackend() {
     client.write((uint8_t*)audioBuffer, dataSize);
     client.print(tail);
 
+    // Данные отправлены — немедленно освобождаем 80 КБ буфера: они нужны
+    // под буфер картинки 108 КБ при чтении ответа сервера.
+    free(audioBuffer);
+    audioBuffer = NULL;
+    Serial.printf("Аудио отправлено, буфер освобождён. Свободно RAM: %u\n", ESP.getFreeHeap());
+
     // Ждём ответ сервера (STT + ИИ могут обрабатываться до 30 сек)
     uint32_t waitStart = millis();
     while (client.available() == 0) {
@@ -472,16 +493,26 @@ void sendVoiceToBackend() {
     }
 
     String contentType = "";
+    // Читаем заголовки: каждая строка уже доступна после проверки available(),
+    // иначе readStringUntil зависает на таймауте
     uint32_t headerTimeout = millis();
-    while (client.connected()) {
-        String line = client.readStringUntil('\n');
-        if (line.length() <= 1) break; // пустая строка = конец заголовков
-        String lower = line; lower.toLowerCase();
-        if (lower.startsWith("content-type:")) {
-            contentType = line.substring(13);
-            contentType.trim();
+    bool headersDone = false;
+    while (!headersDone && millis() - headerTimeout < 20000) {
+        if (client.available() > 0) {
+            String line = client.readStringUntil('\n');
+            if (line.length() <= 1) {
+                headersDone = true; // пустая строка = конец заголовков
+            } else {
+                String lower = line; lower.toLowerCase();
+                if (lower.startsWith("content-type:")) {
+                    contentType = line.substring(13);
+                    contentType.trim();
+                }
+            }
+        } else {
+            delay(10);
+            if (!client.connected()) break; // сервер закрыл соединение
         }
-        if (millis() - headerTimeout > 15000) break;
     }
 
     if (httpCode != 200) {
@@ -521,18 +552,25 @@ void sendVoiceToBackend() {
         Serial.printf("Прочитано %d из %d байт картинки\n", bytesRead, bufferSize);
         if (bytesRead == bufferSize) {
             tft.drawRGBBitmap(0, 0, (uint16_t*)imgBuf, 320, 170);
+            // Результат остаётся на экране, пока не нажата BOOT.
+            // Переход в режим ожидания выполнит checkResetButton() после отпускания.
+            Serial.println("Результат на экране. Нажмите BOOT для возврата...");
+            while (digitalRead(RESET_BUTTON_PIN) == HIGH) delay(50);
         } else {
             updateDisplay("Error", "Stream Corrupted", ST77XX_RED);
+            delay(2000);
         }
         free(imgBuf);
     } else {
-        // JSON (например, команда countdown)
+        // JSON (например, команды countdown, clock)
         String payload = client.readString();
         StaticJsonDocument<500> doc;
         if (deserializeJson(doc, payload) == DeserializationError::Ok) {
             String type = doc["type"].as<String>();
             if (type == "action" && doc["command"].as<String>() == "countdown") {
                 runLocalCountdown(doc["duration_seconds"].as<int>());
+            } else if (type == "action" && doc["command"].as<String>() == "clock") {
+                runLocalClock(doc["epoch_utc"].as<long>(), doc["offset_seconds"].as<long>());
             }
         } else {
             Serial.println("Ошибка парсинга JSON-ответа: " + payload.substring(0, 200));
@@ -651,6 +689,8 @@ void sendToBackend(String textCommand) {
                 if (command == "countdown") {
                     int seconds = doc["duration_seconds"].as<int>();
                     runLocalCountdown(seconds);
+                } else if (command == "clock") {
+                    runLocalClock(doc["epoch_utc"].as<long>(), doc["offset_seconds"].as<long>());
                 }
             }
         }
@@ -700,7 +740,63 @@ void runLocalCountdown(int totalSeconds) {
     tft.setTextColor(ST77XX_YELLOW);
     tft.setTextSize(4);
     tft.println("DONE!");
-    delay(3000);
+    delay(5000);
+    showIdleScreen(); // возвращаемся в режим ожидания
+}
+
+// --- ЛОКАЛЬНЫЕ ЧАСЫ (команда "clock" от бэкенда) ---
+// Бэк передаёт текущее Unix-время (UTC) и смещение часового пояса.
+// Устройство само тикает время по millis() до выхода по кнопке BOOT.
+void runLocalClock(long epochUtc, long offsetSeconds) {
+    long base = epochUtc + offsetSeconds; // локальное время в секундах
+    long startMillis = millis();
+
+    tft.fillScreen(ST77XX_BLACK);
+    tft.drawRect(5, 5, 310, 160, ST77XX_CYAN);
+    tft.setCursor(80, 20);
+    tft.setTextColor(ST77XX_WHITE);
+    tft.setTextSize(2);
+    tft.print("CLOCK");
+
+    long lastShownSec = -1;
+    Serial.println("Часы запущены. Нажмите BOOT для выхода...");
+
+    // Работаем, пока пользователь не нажмёт BOOT
+    while (digitalRead(RESET_BUTTON_PIN) == HIGH) {
+        long elapsed = (long)(millis() - startMillis) / 1000;
+        long totalSec = base + elapsed;
+
+        // Разрыв только при смене отображаемой секунды
+        if (totalSec != lastShownSec) {
+            lastShownSec = totalSec;
+
+            long daySec = totalSec % 86400;
+            int hh = (int)(daySec / 3600);
+            int mm = (int)((daySec % 3600) / 60);
+            int ss = (int)(daySec % 60);
+
+            // "HH:MM:SS" = 8 символов, при size 6 это 288 px по ширине.
+            // Центрируем: x = (320 - 288) / 2 = 16. Одна строка на весь экран.
+            tft.fillRect(0, 60, 320, 70, ST77XX_BLACK);
+
+            tft.setTextSize(6);
+            tft.setCursor(16, 70);
+            tft.setTextColor(ST77XX_GREEN);
+            if (hh < 10) tft.print("0");
+            tft.print(hh);
+            tft.print(":");
+            if (mm < 10) tft.print("0");
+            tft.print(mm);
+            tft.print(":");
+            if (ss < 10) tft.print("0");
+            tft.print(ss);
+        }
+        delay(100);
+    }
+
+    // Ждём отпускания кнопки, чтобы не стартовать запись голосом
+    while (digitalRead(RESET_BUTTON_PIN) == LOW) delay(20);
+    showIdleScreen();
 }
 
 String urlDecode(String str) {
@@ -811,12 +907,11 @@ void setup() {
     tft.setTextColor(ST77XX_WHITE);
     tft.println("Token: " + String(deviceToken.length() ? "set" : "NOT SET!"));
 
-    // Инициализация аудио: ADC-аттенюация 11 дБ (диапазон ~0..3.3В) и буфер PCM
+    // Инициализация аудио: ADC-аттенюация 11 дБ.
+    // Аудио-буфер выделяется только на время записи (см. recordAudio),
+    // чтобы 80 КБ не занимали RAM постоянно — иначе не хватает памяти
+    // под буфер картинки 108 КБ при получении ответа бэкенда.
     analogSetPinAttenuation(MIC_PIN, ADC_11db);
-    audioBuffer = (int16_t*)malloc(RECORD_SAMPLES * sizeof(int16_t));
-    if (audioBuffer == NULL) {
-        Serial.println("Ошибка RAM: не удалось выделить аудио-буфер!");
-    }
 
     server.on("/", handleRoot);
     server.on("/send", handleSend);

@@ -14,8 +14,17 @@
 
 
 # Комментарий
+
+TEST
 Для запуска виртуального окружения нужно выполнить команду: 
 source venv/bin/activate
 
 Запуск сервера как обычно (пока активировано окружение):
 uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+
+PROD
+• Запуск сервера: sudo systemctl start smart_device_backend
+• Проверить статус и ошибки: sudo systemctl status smart_device_backend
+• Перезапустить после обновления кода: sudo systemctl restart smart_device_backend
+• Остановить сервер: sudo systemctl stop smart_device_backend
+• Посмотреть логи в реальном времени: sudo journalctl -u smart_device_backend -f
